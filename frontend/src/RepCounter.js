@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
+import { API, authFetch } from './api';
 
 function RepCounter({ user }) {
   const videoRef = useRef(null);
@@ -35,6 +36,12 @@ function RepCounter({ user }) {
     setStage('');
   };
 
+  // stop the camera when the tab changes / component unmounts
+  useEffect(() => () => {
+    const v = videoRef.current;
+    if (v && v.srcObject) v.srcObject.getTracks().forEach(t => t.stop());
+  }, []);
+
   useEffect(() => {
     if (cameraOn) {
       intervalRef.current = setInterval(async () => {
@@ -53,13 +60,13 @@ function RepCounter({ user }) {
           formData.append('exercise', exercise);
 
           try {
-            const res = await fetch('http://127.0.0.1:8000/count-rep', {
+            const res = await authFetch(`${API}/count-rep`, {
               method: 'POST',
               body: formData,
             });
             const data = await res.json();
             if (!data.detected) {
-              setFeedback('Body detect nahi hui — camera ke saamne aao');
+              setFeedback('Body not detected — step in front of the camera');
               return;
             }
 
@@ -92,7 +99,7 @@ function RepCounter({ user }) {
   return (
     <div style={{ background: '#fff', borderRadius: '16px', padding: '20px', boxShadow: '0 2px 12px rgba(0,0,0,0.08)', marginBottom: '20px' }}>
       <h2 style={{ color: '#2d6a4f', margin: '0 0 4px', fontSize: '18px' }}>Rep Counter</h2>
-      <p style={{ color: '#888', marginBottom: '16px', fontSize: '13px' }}>Camera se automatic reps count hoge</p>
+      <p style={{ color: '#888', marginBottom: '16px', fontSize: '13px' }}>Reps are counted automatically using the camera</p>
 
       {/* Exercise selector */}
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap' }}>

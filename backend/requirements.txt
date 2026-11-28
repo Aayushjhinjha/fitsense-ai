@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+numpy
+opencv-python-headless
+mediapipe
+groq
+httpx
+python-dotenv
+python-multipart
