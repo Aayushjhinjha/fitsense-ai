@@ -78,6 +78,12 @@ REMINDER_DAYS_BEFORE = int(os.getenv("REMINDER_DAYS_BEFORE", "3"))
 REMINDER_HOUR = int(os.getenv("REMINDER_HOUR", "10"))          # local server time, 0-23
 REMINDERS_AUTO = os.getenv("REMINDERS_AUTO", "1") not in ("0", "false", "False", "")
 SUPERADMIN_PIN = os.getenv("SUPERADMIN_PIN", "")                # set this on an online server
+# Your own Razorpay account, used to collect SUBSCRIPTION fees from gyms (gyms' member fees use the gyms' own keys)
+PLATFORM_RZP_KEY_ID = os.getenv("PLATFORM_RAZORPAY_KEY_ID", "")
+PLATFORM_RZP_KEY_SECRET = os.getenv("PLATFORM_RAZORPAY_KEY_SECRET", "")
+PLATFORM_RZP_WEBHOOK_SECRET = os.getenv("PLATFORM_RAZORPAY_WEBHOOK_SECRET", "")
+BILLING_GRACE_DAYS = int(os.getenv("BILLING_GRACE_DAYS", "7"))   # days a gym can keep working after its subscription ends
+DEFAULT_TRIAL_DAYS = int(os.getenv("DEFAULT_TRIAL_DAYS", "14"))
 
 
 def db():
@@ -116,7 +122,11 @@ def init_db():
             wa_template_expiring TEXT,
             wa_template_expired TEXT,
             wa_lang TEXT,
-            last_reminder_run TEXT
+            last_reminder_run TEXT,
+            sub_mode TEXT NOT NULL DEFAULT 'free',
+            sub_amount INTEGER NOT NULL DEFAULT 0,
+            sub_days INTEGER NOT NULL DEFAULT 30,
+            paid_until TEXT
         );
         CREATE TABLE IF NOT EXISTS members (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,6 +198,25 @@ def init_db():
             name TEXT NOT NULL,
             ts TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS sub_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gym_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            days INTEGER NOT NULL,
+            rp_id TEXT UNIQUE,
+            short_url TEXT,
+            status TEXT NOT NULL DEFAULT 'created',
+            created TEXT NOT NULL,
+            paid_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS sub_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gym_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            days INTEGER NOT NULL,
+            method TEXT NOT NULL,
+            paid_on TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS announcements (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             gym_id INTEGER NOT NULL,
@@ -206,6 +235,10 @@ def init_db():
         _add_col(c, "members", "pin_salt", "TEXT")
         _add_col(c, "members", "pin_hash", "TEXT")
         _add_col(c, "events", "member_id", "INTEGER")
+        _add_col(c, "gyms", "sub_mode", "TEXT NOT NULL DEFAULT 'free'")
+        _add_col(c, "gyms", "sub_amount", "INTEGER NOT NULL DEFAULT 0")
+        _add_col(c, "gyms", "sub_days", "INTEGER NOT NULL DEFAULT 30")
+        _add_col(c, "gyms", "paid_until", "TEXT")
         c.execute("UPDATE members SET no=id WHERE no IS NULL")          # keeps old codes like M001
         for r in c.execute("SELECT id FROM members WHERE qr_token IS NULL").fetchall():
             c.execute("UPDATE members SET qr_token=? WHERE id=?", (secrets.token_hex(6), r["id"]))
@@ -283,6 +316,25 @@ def parse_member_no(s):
     return int(m.group(1)) if m else None
 
 
+def billing_info(g):
+    """Subscription state of a gym: free | active | past_due (still works, warned) | expired (blocked until paid)."""
+    mode = g["sub_mode"] or "free"
+    info = {"mode": mode, "state": "free", "paidUntil": g["paid_until"], "amount": g["sub_amount"] or 0,
+            "days": g["sub_days"] or 30, "graceDays": BILLING_GRACE_DAYS, "daysLeft": None}
+    if mode != "paid":
+        return info
+    today = date.today()
+    until = date.fromisoformat(g["paid_until"]) if g["paid_until"] else today - timedelta(days=BILLING_GRACE_DAYS + 1)
+    info["daysLeft"] = (until - today).days
+    if until >= today:
+        info["state"] = "active"
+    elif today <= until + timedelta(days=BILLING_GRACE_DAYS):
+        info["state"] = "past_due"
+    else:
+        info["state"] = "expired"
+    return info
+
+
 def razorpay_ready(g):
     return bool(g["razorpay_key_id"] and g["razorpay_key_secret"])
 
@@ -323,6 +375,7 @@ def gym_private(g):
     d.update({
         "id": g["id"], "status": g["status"], "ownerName": g["owner_name"] or "", "ownerPhone": g["owner_phone"] or "",
         "pinTemp": bool(g["pin_temp"]),
+        "billing": billing_info(g),
         "razorpay": {"keyId": g["razorpay_key_id"] or "", "hasSecret": bool(g["razorpay_key_secret"]), "hasWebhookSecret": bool(g["razorpay_webhook_secret"])},
         "whatsapp": {"hasToken": bool(g["whatsapp_token"]), "phoneId": g["whatsapp_phone_id"] or "",
                      "templateExpiring": g["wa_template_expiring"] or DEFAULT_TEMPLATE_EXPIRING,
@@ -408,7 +461,7 @@ def new_session(role, gym_id=None, member_id=None):
     return token
 
 
-def _auth(token, roles):
+def _auth(token, roles, allow_expired=False):
     s = SESSIONS.get(token or "")
     if not s or s["exp"] < time.time():
         SESSIONS.pop(token or "", None)
@@ -419,6 +472,11 @@ def _auth(token, roles):
         g = get_gym(s["gym_id"])
         if not g or g["status"] != "active":
             raise HTTPException(403, "This gym account is suspended. Please contact support.")
+        if billing_info(g)["state"] == "expired":
+            if s["role"] == "member":
+                raise HTTPException(403, "This gym's service is paused. Please contact the gym.")
+            if not allow_expired:
+                raise HTTPException(402, "Your FitSense subscription has expired. Please renew to continue.")
     return s
 
 
@@ -428,6 +486,11 @@ def require_admin(x_auth_token: str = Header(default="")):
 
 def require_owner(x_auth_token: str = Header(default="")):
     return _auth(x_auth_token, ("owner",))
+
+
+def require_owner_billing(x_auth_token: str = Header(default="")):
+    """Owner endpoints that must keep working even when the subscription has expired (so the owner can pay)."""
+    return _auth(x_auth_token, ("owner",), allow_expired=True)
 
 
 def require_member(x_auth_token: str = Header(default="")):
@@ -635,7 +698,7 @@ async def count_rep(file: UploadFile = File(...), exercise: str = "squat"):
 @app.get("/public/gym/{code}")
 def public_gym(code: str):
     g = get_gym_by_code(code)
-    if not g or g["status"] != "active":
+    if not g or g["status"] != "active" or billing_info(g)["state"] == "expired":
         raise HTTPException(404, "Gym not found")
     return gym_public(g)
 
@@ -644,7 +707,7 @@ def public_gym(code: str):
 async def sales_agent(data: dict, request: Request):
     rate_limit("chat:" + (request.client.host if request.client else "x"), 20)
     g = get_gym_by_code(data.get("gym", ""))
-    if not g or g["status"] != "active":
+    if not g or g["status"] != "active" or billing_info(g)["state"] == "expired":
         raise HTTPException(404, "Gym not found")
     message = str(data.get("message", ""))[:1000]
     history = data.get("history", [])
@@ -755,7 +818,7 @@ def admin_change(data: dict, s: dict = Depends(require_admin)):
     if SUPERADMIN_PIN:
         raise HTTPException(400, "The admin PIN is set in the server environment (SUPERADMIN_PIN)")
     if not check_pin_ok(str(data.get("old", "")), get_setting("admin_salt"), get_setting("admin_hash")):
-        raise HTTPException(401, "Current PIN is incorrect")
+        raise HTTPException(400, "Current PIN is incorrect")
     new = str(data.get("new", ""))
     check_pin_format(new)
     salt, h = make_pin_hash(new)
@@ -800,6 +863,8 @@ def member_login(data: dict):
         raise HTTPException(401, "Incorrect gym code, member ID or PIN. If you have no PIN yet, ask the gym.")
     if g["status"] != "active":
         raise HTTPException(403, "This gym account is suspended. Please contact the gym.")
+    if billing_info(g)["state"] == "expired":
+        raise HTTPException(403, "This gym's service is paused. Please contact the gym.")
     lock_clear(key)
     return {"token": new_session("member", g["id"], r["id"]), "gym": gym_public(g), "member": member_out(r)}
 
@@ -812,7 +877,7 @@ def auth_logout(x_auth_token: str = Header(default="")):
 
 @app.get("/auth/me")
 def auth_me(x_auth_token: str = Header(default="")):
-    s = _auth(x_auth_token, ("admin", "owner", "member"))
+    s = _auth(x_auth_token, ("admin", "owner", "member"), allow_expired=True)
     if s["role"] == "admin":
         return {"role": "admin"}
     g = get_gym(s["gym_id"])
@@ -829,7 +894,7 @@ def auth_me(x_auth_token: str = Header(default="")):
 def owner_change_pin(data: dict, s: dict = Depends(require_owner)):
     g = get_gym(s["gym_id"])
     if not check_pin_ok(str(data.get("old", "")), g["pin_salt"], g["pin_hash"]):
-        raise HTTPException(401, "Current PIN is incorrect")
+        raise HTTPException(400, "Current PIN is incorrect")
     new = str(data.get("new", ""))
     check_pin_format(new)
     salt, h = make_pin_hash(new)
@@ -843,7 +908,7 @@ def member_change_pin(data: dict, s: dict = Depends(require_member)):
     with db() as c:
         r = c.execute("SELECT * FROM members WHERE id=? AND gym_id=?", (s["member_id"], s["gym_id"])).fetchone()
         if not r or not check_pin_ok(str(data.get("old", "")), r["pin_salt"], r["pin_hash"]):
-            raise HTTPException(401, "Current PIN is incorrect")
+            raise HTTPException(400, "Current PIN is incorrect")
         new = str(data.get("new", ""))
         check_pin_format(new)
         salt, h = make_pin_hash(new)
@@ -1102,12 +1167,33 @@ def pay_member(member_id: int, data: dict = None, s: dict = Depends(require_owne
     return member_out(row)
 
 
+def _delete_member(c, gym_id, member_id):
+    """Removes a member and their personal data (PIN, face data, reminders, links).
+    Payment and attendance history is kept for the gym's accounts, but without the person's name."""
+    c.execute("UPDATE payments SET name='Deleted member', member_id=NULL WHERE member_id=? AND gym_id=?", (member_id, gym_id))
+    c.execute("UPDATE events SET name='Deleted member', member_id=NULL WHERE member_id=? AND gym_id=?", (member_id, gym_id))
+    c.execute("DELETE FROM payment_links WHERE member_id=? AND gym_id=?", (member_id, gym_id))
+    c.execute("DELETE FROM reminders WHERE member_id=? AND gym_id=?", (member_id, gym_id))
+    c.execute("DELETE FROM members WHERE id=? AND gym_id=?", (member_id, gym_id))
+    for t in [t for t, x in SESSIONS.items() if x.get("role") == "member" and x.get("member_id") == member_id]:
+        SESSIONS.pop(t, None)
+
+
 @app.delete("/members/{member_id}")
 def delete_member(member_id: int, s: dict = Depends(require_owner)):
     with db() as c:
-        c.execute("DELETE FROM members WHERE id=? AND gym_id=?", (member_id, s["gym_id"]))
-    for t in [t for t, x in SESSIONS.items() if x.get("role") == "member" and x.get("member_id") == member_id]:
-        SESSIONS.pop(t, None)
+        _delete_member(c, s["gym_id"], member_id)
+    return {"ok": True}
+
+
+@app.post("/me/delete")
+def me_delete(data: dict, s: dict = Depends(require_member)):
+    """A member deletes their own account (needs their PIN)."""
+    with db() as c:
+        r = c.execute("SELECT * FROM members WHERE id=? AND gym_id=?", (s["member_id"], s["gym_id"])).fetchone()
+        if not r or not check_pin_ok(str(data.get("pin", "")), r["pin_salt"], r["pin_hash"]):
+            raise HTTPException(400, "Incorrect PIN")
+        _delete_member(c, s["gym_id"], r["id"])
     return {"ok": True}
 
 
@@ -1537,7 +1623,7 @@ def _scheduler_loop():
                 with db() as c:
                     gyms = c.execute("SELECT * FROM gyms WHERE status='active'").fetchall()
                 for g in gyms:
-                    if whatsapp_ready(g) and g["last_reminder_run"] != today_str():
+                    if whatsapp_ready(g) and billing_info(g)["state"] != "expired" and g["last_reminder_run"] != today_str():
                         with db() as c:
                             c.execute("UPDATE gyms SET last_reminder_run=? WHERE id=?", (today_str(), g["id"]))
                         print(f"Reminder run ({g['code']}):", run_reminders(g, dry_run=False))
@@ -1548,3 +1634,243 @@ def _scheduler_loop():
 
 if REMINDERS_AUTO and not os.getenv("FITSENSE_NO_SCHEDULER"):
     threading.Thread(target=_scheduler_loop, daemon=True).start()
+
+
+
+# =====================================================================
+#  PLATFORM BILLING: gyms pay YOU a subscription (collected with the PLATFORM_RAZORPAY_* keys)
+# =====================================================================
+def platform_ready():
+    return bool(PLATFORM_RZP_KEY_ID and PLATFORM_RZP_KEY_SECRET)
+
+
+def _sub_link_out(r):
+    return {"id": r["id"], "amount": r["amount"], "days": r["days"], "url": r["short_url"], "status": r["status"],
+            "created": r["created"], "paidAt": r["paid_at"]}
+
+
+def _extend_subscription(c, gym_id, days, amount, method):
+    g = c.execute("SELECT * FROM gyms WHERE id=?", (gym_id,)).fetchone()
+    base = date.today()
+    if g["paid_until"]:
+        base = max(base, date.fromisoformat(g["paid_until"]))
+    new_until = (base + timedelta(days=days)).isoformat()
+    c.execute("UPDATE gyms SET paid_until=? WHERE id=?", (new_until, gym_id))
+    c.execute("INSERT INTO sub_payments (gym_id, amount, days, method, paid_on) VALUES (?,?,?,?,?)",
+              (gym_id, amount, days, method, today_str()))
+    return new_until
+
+
+def _create_sub_link(g):
+    if (g["sub_mode"] or "free") != "paid" or (g["sub_amount"] or 0) <= 0:
+        raise HTTPException(400, "No subscription fee is set for this gym")
+    if not platform_ready():
+        raise HTTPException(400, "Subscription payments are not set up yet (PLATFORM_RAZORPAY keys missing on the server)")
+    body = {
+        "amount": g["sub_amount"] * 100, "currency": "INR", "accept_partial": False,
+        "description": f"FitSense AI subscription - {g['name']} ({g['sub_days']} days)",
+        "notify": {"sms": False, "email": False}, "reminder_enable": False,
+        "notes": {"kind": "subscription", "gym_id": str(g["id"]), "gym": g["code"]},
+    }
+    phone = re.sub(r"\D", "", g["owner_phone"] or "")[-10:]
+    if len(phone) == 10:
+        body["customer"] = {"name": g["owner_name"] or g["name"], "contact": "+91" + phone}
+    try:
+        resp = httpx.post(f"{RAZORPAY_API}/payment_links", json=body, auth=(PLATFORM_RZP_KEY_ID, PLATFORM_RZP_KEY_SECRET), timeout=20)
+    except Exception as e:
+        print("RAZORPAY ERROR (platform):", repr(e))
+        raise HTTPException(502, "Could not reach Razorpay. Please try again.")
+    if resp.status_code >= 400:
+        print("RAZORPAY ERROR (platform):", resp.status_code, resp.text[:300])
+        raise HTTPException(502, "Razorpay rejected the request")
+    j = resp.json()
+    with db() as c:
+        cur = c.execute("INSERT INTO sub_links (gym_id, amount, days, rp_id, short_url, status, created) VALUES (?,?,?,?,?,?,?)",
+                        (g["id"], g["sub_amount"], g["sub_days"], j["id"], j.get("short_url"), "created", now_str()))
+        return c.execute("SELECT * FROM sub_links WHERE id=?", (cur.lastrowid,)).fetchone()
+
+
+def _mark_sub_link_paid(rp_id):
+    """Idempotent: extends the subscription only the first time a link is seen as paid."""
+    with db() as c:
+        link = c.execute("SELECT * FROM sub_links WHERE rp_id=?", (rp_id,)).fetchone()
+        if not link:
+            return False
+        if link["status"] == "paid":
+            return True
+        c.execute("UPDATE sub_links SET status='paid', paid_at=? WHERE id=?", (now_str(), link["id"]))
+        if c.execute("SELECT 1 FROM gyms WHERE id=?", (link["gym_id"],)).fetchone():
+            _extend_subscription(c, link["gym_id"], link["days"], link["amount"], "online")
+    return True
+
+
+def _refresh_sub_link(link):
+    if link["status"] != "paid" and platform_ready():
+        try:
+            resp = httpx.get(f"{RAZORPAY_API}/payment_links/{link['rp_id']}", auth=(PLATFORM_RZP_KEY_ID, PLATFORM_RZP_KEY_SECRET), timeout=20)
+            resp.raise_for_status()
+            status = resp.json().get("status")
+        except Exception as e:
+            print("RAZORPAY ERROR (platform):", repr(e))
+            raise HTTPException(502, "Could not check the status with Razorpay")
+        if status == "paid":
+            _mark_sub_link_paid(link["rp_id"])
+        elif status in ("cancelled", "expired"):
+            with db() as c:
+                c.execute("UPDATE sub_links SET status=? WHERE id=?", (status, link["id"]))
+    with db() as c:
+        return _sub_link_out(c.execute("SELECT * FROM sub_links WHERE id=?", (link["id"],)).fetchone())
+
+
+@app.post("/razorpay/platform-webhook")
+async def platform_webhook(request: Request):
+    """Razorpay calls this (with YOUR platform account) when a gym pays its subscription link."""
+    if not PLATFORM_RZP_WEBHOOK_SECRET:
+        raise HTTPException(503, "Webhook secret is not configured")
+    raw = await request.body()
+    sig = request.headers.get("x-razorpay-signature", "")
+    expected = hmac.new(PLATFORM_RZP_WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(400, "Invalid signature")
+    try:
+        event = json.loads(raw)
+    except Exception:
+        raise HTTPException(400, "Invalid payload")
+    if event.get("event") == "payment_link.paid":
+        rp_id = (((event.get("payload") or {}).get("payment_link") or {}).get("entity") or {}).get("id")
+        if rp_id:
+            _mark_sub_link_paid(rp_id)
+    return {"ok": True}
+
+
+# ---- owner side
+@app.get("/gym/billing")
+def gym_billing(s: dict = Depends(require_owner_billing)):
+    g = get_gym(s["gym_id"])
+    with db() as c:
+        link = c.execute("SELECT * FROM sub_links WHERE gym_id=? AND status='created' ORDER BY id DESC LIMIT 1", (g["id"],)).fetchone()
+        hist = c.execute("SELECT amount, days, method, paid_on FROM sub_payments WHERE gym_id=? ORDER BY id DESC LIMIT 10", (g["id"],)).fetchall()
+    return {"billing": billing_info(g), "online": platform_ready(), "link": _sub_link_out(link) if link else None,
+            "history": [dict(r) for r in hist]}
+
+
+@app.post("/gym/billing/payment-link")
+def gym_billing_link(s: dict = Depends(require_owner_billing)):
+    return _sub_link_out(_create_sub_link(get_gym(s["gym_id"])))
+
+
+@app.post("/gym/billing/refresh")
+def gym_billing_refresh(s: dict = Depends(require_owner_billing)):
+    with db() as c:
+        link = c.execute("SELECT * FROM sub_links WHERE gym_id=? ORDER BY id DESC LIMIT 1", (s["gym_id"],)).fetchone()
+    if not link:
+        raise HTTPException(404, "No payment found")
+    out = _refresh_sub_link(link)
+    return {"link": out, "billing": billing_info(get_gym(s["gym_id"]))}
+
+
+# ---- admin side
+@app.get("/admin/summary")
+def admin_summary(s: dict = Depends(require_admin)):
+    month = today_str()[:7]
+    with db() as c:
+        gyms = c.execute("SELECT * FROM gyms").fetchall()
+        revenue = c.execute("SELECT COALESCE(SUM(amount),0) FROM sub_payments WHERE substr(paid_on,1,7)=?", (month,)).fetchone()[0]
+    states = {"free": 0, "active": 0, "past_due": 0, "expired": 0}
+    mrr = 0
+    for g in gyms:
+        b = billing_info(g)
+        states[b["state"]] += 1
+        if b["state"] in ("active", "past_due"):
+            mrr += round(b["amount"] * 30 / b["days"])
+    return {"gyms": len(gyms), "states": states, "mrr": mrr, "revenueThisMonth": revenue, "platformPayments": platform_ready()}
+
+
+@app.put("/admin/gyms/{gym_id}/billing")
+def admin_set_billing(gym_id: int, data: dict, s: dict = Depends(require_admin)):
+    g = get_gym(gym_id)
+    if not g:
+        raise HTTPException(404, "Gym not found")
+    mode = data.get("mode", g["sub_mode"])
+    if mode not in ("free", "paid"):
+        raise HTTPException(400, "Mode must be free or paid")
+    try:
+        amount = int(data.get("amount", g["sub_amount"]))
+        days = int(data.get("days", g["sub_days"]))
+    except Exception:
+        raise HTTPException(400, "Amount and days must be numbers")
+    if not (0 <= amount <= 1000000) or not (1 <= days <= 3650):
+        raise HTTPException(400, "Amount must be 0-1000000 and days 1-3650")
+    if mode == "paid" and amount <= 0:
+        raise HTTPException(400, "Enter the subscription fee (more than 0) for a paid gym")
+    paid_until = g["paid_until"]
+    if mode == "paid":
+        if "trialDays" in data and str(data["trialDays"]).strip() != "":
+            try:
+                trial = int(data["trialDays"])
+            except Exception:
+                raise HTTPException(400, "Trial days must be a number")
+            if not (0 <= trial <= 365):
+                raise HTTPException(400, "Trial days must be 0-365")
+            paid_until = (date.today() + timedelta(days=trial)).isoformat()
+        elif not paid_until:
+            paid_until = (date.today() + timedelta(days=DEFAULT_TRIAL_DAYS)).isoformat()
+    with db() as c:
+        c.execute("UPDATE gyms SET sub_mode=?, sub_amount=?, sub_days=?, paid_until=? WHERE id=?", (mode, amount, days, paid_until, gym_id))
+    return gym_private(get_gym(gym_id))
+
+
+@app.post("/admin/gyms/{gym_id}/billing/mark-paid")
+def admin_mark_paid(gym_id: int, data: dict = None, s: dict = Depends(require_admin)):
+    """Record an offline payment (cash / UPI) and extend the subscription."""
+    data = data or {}
+    g = get_gym(gym_id)
+    if not g:
+        raise HTTPException(404, "Gym not found")
+    if (g["sub_mode"] or "free") != "paid":
+        raise HTTPException(400, "This gym is on the free plan. Set a subscription fee first.")
+    try:
+        days = int(data.get("days") or g["sub_days"])
+        amount = int(data.get("amount") if data.get("amount") not in (None, "") else g["sub_amount"])
+    except Exception:
+        raise HTTPException(400, "Amount and days must be numbers")
+    if not (1 <= days <= 3650) or not (0 <= amount <= 1000000):
+        raise HTTPException(400, "Invalid amount or days")
+    with db() as c:
+        _extend_subscription(c, gym_id, days, amount, "manual")
+    return gym_private(get_gym(gym_id))
+
+
+@app.post("/admin/gyms/{gym_id}/billing/payment-link")
+def admin_sub_link(gym_id: int, s: dict = Depends(require_admin)):
+    g = get_gym(gym_id)
+    if not g:
+        raise HTTPException(404, "Gym not found")
+    return _sub_link_out(_create_sub_link(g))
+
+
+@app.post("/admin/gyms/{gym_id}/billing/refresh")
+def admin_sub_refresh(gym_id: int, s: dict = Depends(require_admin)):
+    with db() as c:
+        link = c.execute("SELECT * FROM sub_links WHERE gym_id=? ORDER BY id DESC LIMIT 1", (gym_id,)).fetchone()
+    if not link:
+        raise HTTPException(404, "No payment link yet")
+    _refresh_sub_link(link)
+    return gym_private(get_gym(gym_id))
+
+
+@app.delete("/admin/gyms/{gym_id}")
+def admin_delete_gym(gym_id: int, confirm: str = "", s: dict = Depends(require_admin)):
+    """Permanently deletes a gym and ALL its data. The gym code must be passed as ?confirm=CODE."""
+    g = get_gym(gym_id)
+    if not g:
+        raise HTTPException(404, "Gym not found")
+    if norm_code(confirm) != g["code"]:
+        raise HTTPException(400, "Type the gym code to confirm deletion")
+    with db() as c:
+        for t in ("members", "leads", "payments", "payment_links", "reminders", "events", "announcements", "sub_links"):
+            c.execute(f"DELETE FROM {t} WHERE gym_id=?", (gym_id,))
+        c.execute("DELETE FROM gyms WHERE id=?", (gym_id,))
+    for t in [t for t, x in SESSIONS.items() if x.get("gym_id") == gym_id]:
+        SESSIONS.pop(t, None)
+    return {"ok": True}

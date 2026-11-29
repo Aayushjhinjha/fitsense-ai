@@ -64,6 +64,19 @@ The money goes straight to the gym owner's Razorpay account; you never handle it
 4. Owner > Dashboard > **reminders** shows who is due, with **Preview only** (safe) and **Send WhatsApp reminders now**. Every day after `REMINDER_HOUR` (default 10:00) the server sends reminders automatically for every gym that has WhatsApp connected. Each member gets one message per expiry date.
 5. In Meta's test mode, messages only reach numbers you verified.
 
+## Charging gyms a subscription (your revenue)
+1. Admin portal (`#/admin`) > pick a gym > **Billing** > Plan: *Paid subscription*, set fee, period (days) and free trial days > Save.
+2. States: **Active** > **Payment due** (still works, banner shown, grace of `BILLING_GRACE_DAYS` days) > **Expired** (owner sees only the pay screen, members see "service paused"). Data is never deleted by expiry.
+3. Collect money: **Mark paid** (cash/UPI) or **Create payment link** (needs your Razorpay keys below). The owner can also pay from Owner > Settings.
+4. Online payments: set `PLATFORM_RAZORPAY_KEY_ID`, `PLATFORM_RAZORPAY_KEY_SECRET`, `PLATFORM_RAZORPAY_WEBHOOK_SECRET` on the server. In Razorpay Dashboard > Webhooks add `https://YOUR-BACKEND/razorpay/platform-webhook` with event `payment_link.paid` and the same secret. Even without the webhook, "Check payment" works.
+
+## Install as an app (PWA) and legal pages
+- On the https site, Chrome/Edge show **Install app** (Android also "Add to Home screen"). iPhone: Share > Add to Home Screen. This is free; no store needed.
+- Before going live, open `frontend/public/privacy.html`, `terms.html`, `delete-account.html` and replace `[COMPANY NAME]`, `[CONTACT EMAIL]`, `[DATE]`. They are templates, not legal advice. Stores later need these URLs.
+
+## Deleting data
+- Members: Member portal > Delete my account (needs PIN). Owners can remove members. Admin: **Delete gym** (type the gym code). Payment/attendance rows are kept without the person's name.
+
 ## Security notes
 
 - Set `SUPERADMIN_PIN` on any online server; otherwise the first visitor to `#/admin` could create the admin PIN.

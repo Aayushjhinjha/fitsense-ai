@@ -3,6 +3,7 @@ import { call } from './api';
 import { useAuth } from './auth';
 import { Shell, card, input, btn, errBox, C } from './ui';
 import MemberHome from './MemberHome';
+import InstallButton, { LegalLinks } from './InstallButton';
 import PlansTab from './PlansTab';
 import FormChecker from './FormChecker';
 import RepCounter from './RepCounter';
@@ -62,6 +63,7 @@ function MemberLogin({ auth }) {
         </div>
       </div>
       <div style={{ textAlign: 'center', fontSize: '12px' }}><a href="#/owner" style={{ color: C.main }}>Gym owner login</a></div>
+      <LegalLinks />
     </Shell>
   );
 }
@@ -79,8 +81,9 @@ function MemberPortal() {
 
   return (
     <Shell title={gym.name} subtitle={`Welcome, ${member.name}!`} tabs={TABS} tab={tab} onTab={goTab}
-      right={<button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>Log out</button>}>
-      {tab === 'home' && <MemberHome me={member} gym={gym} onlinePayment={!!onlinePayment} refresh={auth.recheck} />}
+      right={<div style={{ display: 'flex', gap: '6px' }}><InstallButton /><button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>Log out</button></div>}>
+      {tab === 'home' && <MemberHome me={member} gym={gym} onlinePayment={!!onlinePayment} refresh={auth.recheck} onDeleted={() => { try { localStorage.removeItem(`fitsense_profile_${gym.code}_${member.id}`); } catch (e) { /* ignore */ } auth.logout(); }} />}
+      {tab === 'home' && <LegalLinks />}
       {tab === 'plans' && <PlansTab storageKey={`fitsense_profile_${gym.code}_${member.id}`} />}
       {tab === 'train' && (<><FormChecker /><RepCounter /></>)}
       {tab === 'news' && <Announcements canEdit={false} />}

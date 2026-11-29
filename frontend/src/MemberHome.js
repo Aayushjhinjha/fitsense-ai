@@ -5,7 +5,7 @@ import { card, btn, errBox, okBox, input, Badge, C } from './ui';
 import ChangePin from './ChangePin';
 
 // A member's own page: membership, Pay Now, entry QR and attendance
-function MemberHome({ me, gym, onlinePayment, refresh }) {
+function MemberHome({ me, gym, onlinePayment, refresh, onDeleted }) {
   const m = me;
   const [att, setAtt] = useState(null);
   const [plan, setPlan] = useState(m.plan in Object.fromEntries(gym.plans.map(p => [p.name, 1])) ? m.plan : (gym.plans[0] || {}).name);
@@ -13,6 +13,9 @@ function MemberHome({ me, gym, onlinePayment, refresh }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState({ ok: '', err: '' });
   const [showPin, setShowPin] = useState(false);
+  const [showDel, setShowDel] = useState(false);
+  const [delPin, setDelPin] = useState('');
+  const [delErr, setDelErr] = useState('');
 
   useEffect(() => { call('/me/attendance').then(setAtt).catch(() => setAtt(null)); }, []);
 
@@ -34,6 +37,14 @@ function MemberHome({ me, gym, onlinePayment, refresh }) {
       else setMsg({ ok: '', err: 'Payment not confirmed yet. If you just paid, wait a minute and try again.' });
     } catch (e) { setMsg({ ok: '', err: e.message }); }
     setBusy(false);
+  };
+
+  const doDelete = async () => {
+    setDelErr('');
+    try {
+      await call('/me/delete', { method: 'POST', body: { pin: delPin } });
+      if (onDeleted) onDeleted();
+    } catch (e) { setDelErr(e.message); }
   };
 
   const active = m.status === 'active';
@@ -108,6 +119,20 @@ function MemberHome({ me, gym, onlinePayment, refresh }) {
         {showPin ? 'Hide' : 'Change my PIN'}
       </button>
       {showPin && <ChangePin path="/member/change-pin" />}
+
+      <button onClick={() => setShowDel(v => !v)} style={{ background: 'transparent', border: '1px solid #f0b0b0', color: '#c00', padding: '8px 20px', borderRadius: '8px', cursor: 'pointer', fontSize: '12px', width: '100%', marginBottom: '16px' }}>
+        {showDel ? 'Cancel' : 'Delete my account'}
+      </button>
+      {showDel && (
+        <div style={{ ...card, border: '1px solid #f0b0b0' }}>
+          <div style={{ fontSize: '13px', color: '#555', marginBottom: '10px' }}>
+            This removes your name, phone, PIN, face data and reminders from {gym.name}. It cannot be undone. Past payment records stay without your name.
+          </div>
+          {delErr && <div style={errBox}>{delErr}</div>}
+          <input type="password" inputMode="numeric" autoComplete="off" placeholder="Enter your PIN to confirm" value={delPin} onChange={e => setDelPin(e.target.value)} style={{ ...input, marginBottom: '10px' }} />
+          <button style={btn('#c00')} disabled={!delPin} onClick={() => { if (window.confirm('Delete your account permanently?')) doDelete(); }}>Delete permanently</button>
+        </div>
+      )}
     </div>
   );
 }

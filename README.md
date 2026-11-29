@@ -118,3 +118,10 @@ Optional, and set per gym by each owner in **Settings** (not in `.env`). Step-by
 
 ## Developer
 Built by Aayush Jhinjhal — [GitHub](https://github.com/Aayushjhinjha)
+
+
+## Subscriptions, install and privacy (new)
+- **Gym subscriptions:** admin portal > gym > Billing (free / paid, trial, mark paid, payment link). See DEPLOY.md.
+- **Install as app (PWA):** works on the online https site, free.
+- **Legal pages:** `privacy.html`, `terms.html`, `delete-account.html` in `frontend/public` - fill the `[PLACEHOLDERS]` first.
+- **Account deletion:** members delete themselves in the app; admin can delete a whole gym.

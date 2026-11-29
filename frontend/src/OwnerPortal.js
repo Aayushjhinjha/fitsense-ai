@@ -8,6 +8,8 @@ import QREntry from './QREntry';
 import FaceEntry from './FaceEntry';
 import Announcements from './Announcements';
 import SettingsPanel from './SettingsPanel';
+import BillingPanel from './BillingPanel';
+import InstallButton, { LegalLinks } from './InstallButton';
 
 const TABS = [
   { id: 'dash', label: 'Dashboard', icon: '📊' },
@@ -50,6 +52,7 @@ function OwnerLogin({ auth }) {
         <button type="submit" disabled={busy || !code || !pin} style={{ ...btn(), width: '100%', padding: '12px' }}>Unlock</button>
         <div style={{ marginTop: '14px', fontSize: '12px' }}><a href="#/" style={{ color: C.main }}>I am a member</a></div>
       </form>
+      <LegalLinks />
     </Shell>
   );
 }
@@ -65,10 +68,26 @@ function OwnerPortal() {
   const gym = auth.me.gym;
   const goTab = (id) => { setTab(id); lsSet('fitsense_owner_tab', id); window.scrollTo(0, 0); };
   const onSaved = (g) => auth.setMe({ role: 'owner', gym: g });
+  const bill = gym.billing || { state: 'free' };
+
+  if (bill.state === 'expired') {
+    return (
+      <Shell title={gym.name} subtitle="Subscription expired"
+        right={<button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>🔒 Lock</button>}>
+        <div style={errBox}>Your FitSense subscription has expired, so the dashboard is paused. Your data is safe. Pay below to continue.</div>
+        <BillingPanel onChange={auth.recheck} />
+      </Shell>
+    );
+  }
 
   return (
     <Shell title={gym.name} subtitle={`Owner • code ${gym.code}`} tabs={TABS} tab={tab} onTab={goTab}
-      right={<button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>🔒 Lock</button>}>
+      right={<div style={{ display: 'flex', gap: '6px' }}><InstallButton /><button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>🔒 Lock</button></div>}>
+      {bill.state === 'past_due' && (
+        <div style={{ background: '#fff3cd', color: '#856404', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', marginBottom: '14px' }}>
+          Your FitSense subscription payment is due. <button onClick={() => goTab('settings')} style={{ background: 'none', border: 'none', color: '#856404', textDecoration: 'underline', cursor: 'pointer', fontWeight: 'bold' }}>Pay now</button>
+        </div>
+      )}
       {gym.pinTemp && (
         <div style={{ background: '#fff3cd', color: '#856404', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', marginBottom: '14px' }}>
           You are using a temporary PIN. <button onClick={() => goTab('settings')} style={{ background: 'none', border: 'none', color: '#856404', textDecoration: 'underline', cursor: 'pointer', fontWeight: 'bold' }}>Change it now</button>
@@ -78,7 +97,8 @@ function OwnerPortal() {
       {tab === 'entry' && (<><QREntry /><FaceEntry /></>)}
       {tab === 'fees' && <FeesManager gym={gym} />}
       {tab === 'news' && <Announcements canEdit />}
-      {tab === 'settings' && <SettingsPanel gym={gym} onSaved={onSaved} />}
+      {tab === 'settings' && (<>{bill.mode === 'paid' && <BillingPanel onChange={auth.recheck} />}<SettingsPanel gym={gym} onSaved={onSaved} /></>)}
+      <LegalLinks />
     </Shell>
   );
 }

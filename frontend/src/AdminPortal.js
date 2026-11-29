@@ -1,11 +1,77 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { call, portalLinks, waLink } from './api';
 import { useAuth } from './auth';
+import InstallButton from './InstallButton';
 import { Shell, card, input, btn, ghost, errBox, okBox, Field, Badge, copyText, C } from './ui';
 
 function credentialsText(g, pin) {
   const l = portalLinks(g.code);
   return `Your ${g.name} account is ready!\n\nOwner login: ${l.owner}\nGym code: ${g.code}\nOwner PIN: ${pin} (please change it after your first login)\n\nMember app link (share with your members): ${l.member}\nVisitor page: ${l.visitor}`;
+}
+
+const STATE = { free: ['FREE', '#eee', '#666'], active: ['ACTIVE', C.soft, C.dark], past_due: ['PAYMENT DUE', '#fff3cd', '#856404'], expired: ['EXPIRED', '#ffe0e0', '#c00'] };
+
+function BillingSection({ g, onChanged, onError }) {
+  const b = g.billing;
+  const [open, setOpen] = useState(false);
+  const [f, setF] = useState({ mode: b.mode, amount: b.amount || '', days: b.days || 30, trialDays: '' });
+  const [link, setLink] = useState(null);
+  const [note, setNote] = useState('');
+  const [label, bg, fg] = STATE[b.state] || STATE.free;
+  const run = async (fn, okMsg) => {
+    onError(''); setNote('');
+    try { await fn(); if (okMsg) setNote(okMsg); onChanged(); } catch (e) { onError(e.message); }
+  };
+  const save = () => run(() => call(`/admin/gyms/${g.id}/billing`, { method: 'PUT', body: { mode: f.mode, amount: Number(f.amount) || 0, days: Number(f.days) || 30, trialDays: f.trialDays } }), 'Saved');
+  const markPaid = () => { if (window.confirm(`Record a payment of ₹${b.amount} and extend ${g.name} by ${b.days} days?`)) run(() => call(`/admin/gyms/${g.id}/billing/mark-paid`, { method: 'POST', body: {} }), 'Payment recorded'); };
+  const mkLink = () => run(async () => setLink(await call(`/admin/gyms/${g.id}/billing/payment-link`, { method: 'POST' })));
+  const refresh = () => run(() => call(`/admin/gyms/${g.id}/billing/refresh`, { method: 'POST' }), 'Checked');
+  return (
+    <div style={{ borderTop: '1px solid #eee', paddingTop: '10px', marginBottom: '10px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+        <div style={{ fontSize: '12px', color: '#555' }}>
+          Subscription: <Badge bg={bg} fg={fg}>{label}</Badge>
+          {b.mode === 'paid' && <> &nbsp;₹{b.amount}/{b.days}d • until {b.paidUntil || '-'}</>}
+        </div>
+        <button style={ghost} onClick={() => setOpen(v => !v)}>{open ? 'Close' : 'Billing'}</button>
+      </div>
+      {note && <div style={{ fontSize: '12px', color: C.main, marginTop: '6px' }}>{note}</div>}
+      {open && (
+        <div style={{ marginTop: '10px', background: '#f8f8f8', borderRadius: '10px', padding: '12px' }}>
+          <Field label="Plan">
+            <select style={input} value={f.mode} onChange={e => setF({ ...f, mode: e.target.value })}>
+              <option value="free">Free (no subscription)</option>
+              <option value="paid">Paid subscription</option>
+            </select>
+          </Field>
+          {f.mode === 'paid' && (
+            <>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <div style={{ flex: 1 }}><Field label="Fee (₹)"><input style={input} inputMode="numeric" value={f.amount} onChange={e => setF({ ...f, amount: e.target.value })} /></Field></div>
+                <div style={{ flex: 1 }}><Field label="Period (days)"><input style={input} inputMode="numeric" value={f.days} onChange={e => setF({ ...f, days: e.target.value })} /></Field></div>
+              </div>
+              <Field label="Free trial days from today" hint="Optional. Leave empty to keep the current paid-until date."><input style={input} inputMode="numeric" value={f.trialDays} onChange={e => setF({ ...f, trialDays: e.target.value })} /></Field>
+            </>
+          )}
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            <button style={btn()} onClick={save}>Save</button>
+            {b.mode === 'paid' && <button style={btn('#185FA5')} onClick={markPaid}>Mark paid (cash/UPI)</button>}
+            {b.mode === 'paid' && <button style={ghost} onClick={mkLink}>Create payment link</button>}
+            {b.mode === 'paid' && <button style={ghost} onClick={refresh}>Check payment</button>}
+          </div>
+          {link && (
+            <div style={{ fontSize: '12px', marginTop: '10px', wordBreak: 'break-all' }}>
+              <a href={link.url} target="_blank" rel="noreferrer" style={{ color: C.main }}>{link.url}</a>
+              <div style={{ display: 'flex', gap: '6px', marginTop: '6px' }}>
+                <button style={ghost} onClick={() => copyText(link.url)}>Copy</button>
+                {g.ownerPhone && <a style={{ ...ghost, textDecoration: 'none' }} target="_blank" rel="noreferrer" href={waLink(g.ownerPhone, `FitSense subscription for ${g.name}: ₹${link.amount}. Pay here: ${link.url}`)}>WhatsApp</a>}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function AdminLogin({ auth }) {
@@ -57,9 +123,10 @@ function AdminPortal() {
   const [form, setForm] = useState({ name: '', code: '', ownerName: '', ownerPhone: '' });
   const [created, setCreated] = useState(null);   // {gym, pin, title}
   const [copied, setCopied] = useState(false);
+  const [sum, setSum] = useState(null);
 
   const load = useCallback(async () => {
-    try { setGyms(await call('/admin/gyms')); setError(''); } catch (e) { setError(e.message); }
+    try { setGyms(await call('/admin/gyms')); setError(''); call('/admin/summary').then(setSum).catch(() => {}); } catch (e) { setError(e.message); }
   }, []);
 
   useEffect(() => { if (auth.state === 'open') load(); }, [auth.state, load]);
@@ -85,6 +152,12 @@ function AdminPortal() {
     try { await call(`/admin/gyms/${g.id}`, { method: 'PATCH', body: { status } }); load(); } catch (err) { setError(err.message); }
   };
 
+  const deleteGym = async (g) => {
+    const typed = window.prompt(`This permanently deletes ${g.name} with all members, payments and settings. Type the gym code "${g.code}" to confirm:`);
+    if (!typed) return;
+    try { await call(`/admin/gyms/${g.id}?confirm=${encodeURIComponent(typed.trim().toLowerCase())}`, { method: 'DELETE' }); load(); } catch (err) { setError(err.message); }
+  };
+
   const resetPin = async (g) => {
     if (!window.confirm(`Create a new owner PIN for ${g.name}? The old PIN stops working.`)) return;
     try {
@@ -95,7 +168,18 @@ function AdminPortal() {
 
   return (
     <Shell title="FitSense AI" subtitle="Platform admin"
-      right={<button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>🔒 Lock</button>}>
+      right={<div style={{ display: 'flex', gap: '6px' }}><InstallButton /><button onClick={auth.logout} style={{ ...btn(C.dark), fontSize: '11px', padding: '5px 12px' }}>🔒 Lock</button></div>}>
+
+      {sum && (
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '14px' }}>
+          {[['Gyms', sum.gyms], ['Monthly recurring', '₹' + sum.mrr.toLocaleString()], ['Collected this month', '₹' + sum.revenueThisMonth.toLocaleString()], ['Payment due', sum.states.past_due], ['Expired', sum.states.expired]].map(([k, v]) => (
+            <div key={k} style={{ ...card, margin: 0, padding: '10px', flex: 1, minWidth: '90px', textAlign: 'center' }}>
+              <div style={{ fontWeight: 'bold', color: C.main, fontSize: '16px' }}>{v}</div><div style={{ fontSize: '10px', color: '#888' }}>{k}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      {sum && !sum.platformPayments && <div style={{ fontSize: '12px', color: '#888', marginBottom: '12px' }}>Online subscription payment is off (set PLATFORM_RAZORPAY_KEY_ID / SECRET on the server). You can still use "Mark paid".</div>}
 
       {error && <div style={errBox}>{error}</div>}
 
@@ -155,12 +239,14 @@ function AdminPortal() {
             <Badge bg={g.razorpayReady ? C.soft : '#eee'} fg={g.razorpayReady ? C.dark : '#888'}>Razorpay {g.razorpayReady ? 'ON' : 'off'}</Badge>
             <Badge bg={g.whatsappReady ? C.soft : '#eee'} fg={g.whatsappReady ? C.dark : '#888'}>WhatsApp {g.whatsappReady ? 'ON' : 'off'}</Badge>
           </div>
+          <BillingSection g={g} onChanged={load} onError={setError} />
           <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
             <button style={ghost} onClick={() => resetPin(g)}>Reset owner PIN</button>
             {g.status === 'active'
               ? <button style={{ ...ghost, color: '#c00' }} onClick={() => setStatus(g, 'suspended')}>Suspend</button>
               : <button style={{ ...ghost, color: C.main }} onClick={() => setStatus(g, 'active')}>Activate</button>}
             <button style={ghost} onClick={() => copyText(portalLinks(g.code).visitor)}>Copy visitor link</button>
+            <button style={{ ...ghost, color: '#c00' }} onClick={() => deleteGym(g)}>Delete gym</button>
           </div>
         </div>
       ))}
