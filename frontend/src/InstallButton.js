@@ -24,9 +24,9 @@ export function LegalLinks() {
   const a = { color: '#2d6a4f', fontSize: '12px', margin: '0 6px' };
   return (
     <div style={{ textAlign: 'center', marginTop: '18px' }}>
-      <a style={a} href="privacy.html" target="_blank" rel="noreferrer">Privacy</a>
-      <a style={a} href="terms.html" target="_blank" rel="noreferrer">Terms</a>
-      <a style={a} href="delete-account.html" target="_blank" rel="noreferrer">Delete account</a>
+      <a style={a} href="privacy.html">Privacy</a>
+      <a style={a} href="terms.html">Terms</a>
+      <a style={a} href="delete-account.html">Delete account</a>
     </div>
   );
 }
