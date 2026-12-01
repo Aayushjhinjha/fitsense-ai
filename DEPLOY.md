@@ -77,8 +77,37 @@ The money goes straight to the gym owner's Razorpay account; you never handle it
 ## Deleting data
 - Members: Member portal > Delete my account (needs PIN). Owners can remove members. Admin: **Delete gym** (type the gym code). Payment/attendance rows are kept without the person's name.
 
-## Security notes
+## Security (read before going online)
 
-- Set `SUPERADMIN_PIN` on any online server; otherwise the first visitor to `#/admin` could create the admin PIN.
-- Gym owners' Razorpay/WhatsApp secrets are stored in the database file (never sent back to the browser). Protect the disk and your backups.
-- Logins lock after 5 wrong attempts (1 minute for admin and owners, 5 minutes for a member ID). Everyone is logged out when the backend restarts.
+### What the app does for you
+- Owner and admin logins use a **password** (8+ characters, letters and numbers). Members keep a 4 to 8 digit PIN. Everything is stored only as salted hashes.
+- Wrong logins lock the account for longer each time (1 min, 2 min, 4 min ... up to 1 hour) and also lock the **IP address** after 15 wrong tries.
+- Logins are kept in the database, so a restart does not log everyone out. Only a hash of each login token is stored.
+- Gym Razorpay/WhatsApp keys are **encrypted** in the database (Fernet). The key is `FITSENSE_SECRET_KEY` (or, locally, a file `secret.key` next to the database).
+- Security headers on every response, request size limit, API docs pages hidden in production.
+- **Security log** (Admin portal > Security and backups): logins, failed logins, gym created/suspended/deleted, password resets, key changes, backups. Kept 180 days.
+- **Daily automatic backup** of the database (last 14 kept in a `backups` folder next to the database). The encryption key is not inside a backup.
+- Face data is saved only after the owner confirms the member agreed (consent checkbox), and only as numbers, never a photo.
+
+### Production mode (online servers)
+Set `FITSENSE_ENV=production`. The server then **refuses to start** unless:
+- `SUPERADMIN_PIN` is set (8+ characters, use letters + numbers)
+- `ALLOWED_ORIGINS` lists your website address (not `*`)
+- `FITSENSE_SECRET_KEY` is set. Create one with: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and store it safely (password manager). **If you lose it, saved gym keys cannot be read; owners would have to enter them again.**
+
+Render environment variables for the backend: `FITSENSE_ENV=production`, `SUPERADMIN_PIN`, `ALLOWED_ORIGINS`, `FITSENSE_SECRET_KEY`, `FITSENSE_DB_PATH=/data/fitsense.db`, `GROQ_API_KEY`. (`TRUST_PROXY` is on automatically in production so each user's real IP is used for lockouts.)
+
+### Your checklist
+1. Use HTTPS only (Render and Vercel give it automatically).
+2. Download a backup from the Admin portal every week and keep it outside the server (cloud drive). Test restoring it once.
+3. Never put keys or `.env` in git. Rotate a key immediately if it ever leaks.
+4. Update packages every month: `pip install -U -r backend/requirements.txt`, then run the tests.
+5. Check the Security log for "FAILED" lines now and then.
+6. Frontend (Vercel): `frontend/vercel.json` adds security headers; keep it in the repo.
+7. Before taking real customers: have someone you trust try to break the app (a basic penetration test), and fill in the legal pages with your real company details. If you store member data of many people, read India's DPDP Act 2023 obligations (consent, deletion, breach notice).
+
+### Known limits (honest list)
+- SQLite is one file on one server. Fine for a few dozen gyms; move to PostgreSQL when you grow.
+- Lockout counters are kept in memory (they reset when the server restarts). One server only.
+- The build tools of the React app (react-scripts) have known warnings from `npm audit`; they do not ship to users' browsers. Plan a move to Vite later.
+- No two-factor login yet. The admin password is the key to everything: make it long and unique.

@@ -27,7 +27,14 @@ MODEL = "openai/gpt-oss-120b"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 POSE_MODEL_PATH = os.path.join(BASE_DIR, "pose_landmarker.task")
 
-app = FastAPI()
+IS_PROD = os.getenv("FITSENSE_ENV", "").strip().lower() == "production"
+_tp = os.getenv("TRUST_PROXY")
+# Online (production) servers sit behind a proxy (Render), so its X-Forwarded-For is trusted by default. Set TRUST_PROXY=0 to turn off.
+TRUST_PROXY = IS_PROD if _tp is None else _tp.strip().lower() in ("1", "true", "yes")
+MAX_BODY_BYTES = int(os.getenv("MAX_BODY_MB", "12")) * 1024 * 1024
+
+# Online (production) mode hides the API docs pages
+app = FastAPI(docs_url=None if IS_PROD else "/docs", redoc_url=None, openapi_url=None if IS_PROD else "/openapi.json")
 
 # Comma-separated list of allowed frontend origins, e.g. "https://myapp.vercel.app,http://localhost:3000".
 # Default "*" is fine for local use; set it when you deploy online.
@@ -39,6 +46,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    """Rejects huge uploads and adds standard protective headers to every response."""
+    try:
+        if int(request.headers.get("content-length") or 0) > MAX_BODY_BYTES:
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "Request too large"}, status_code=413)
+    except ValueError:
+        pass
+    resp = await call_next(request)
+    h = resp.headers
+    h["X-Content-Type-Options"] = "nosniff"
+    h["X-Frame-Options"] = "DENY"
+    h["Referrer-Policy"] = "no-referrer"
+    h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    h["Cache-Control"] = "no-store"
+    if IS_PROD or request.headers.get("x-forwarded-proto") == "https":
+        h["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.url.path not in ("/docs", "/redoc", "/openapi.json"):
+        h["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    return resp
+
 
 def calculate_angle(a, b, c):
     a = np.array(a)
@@ -84,12 +114,100 @@ PLATFORM_RZP_KEY_SECRET = os.getenv("PLATFORM_RAZORPAY_KEY_SECRET", "")
 PLATFORM_RZP_WEBHOOK_SECRET = os.getenv("PLATFORM_RAZORPAY_WEBHOOK_SECRET", "")
 BILLING_GRACE_DAYS = int(os.getenv("BILLING_GRACE_DAYS", "7"))   # days a gym can keep working after its subscription ends
 DEFAULT_TRIAL_DAYS = int(os.getenv("DEFAULT_TRIAL_DAYS", "14"))
+BACKUP_KEEP = int(os.getenv("BACKUP_KEEP", "14"))                # how many daily database backups to keep
+BACKUP_DIR = os.getenv("FITSENSE_BACKUP_DIR") or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "backups")
+
+
+def _startup_checks():
+    """In production mode the server refuses to start with an unsafe setup."""
+    if not IS_PROD:
+        if not SUPERADMIN_PIN:
+            print("NOTE: SUPERADMIN_PIN is not set. Fine on your own computer; REQUIRED on an online server.")
+        return
+    problems = []
+    if len(SUPERADMIN_PIN) < 8:
+        problems.append("SUPERADMIN_PIN must be set and at least 8 characters")
+    if "*" in ALLOWED_ORIGINS or not ALLOWED_ORIGINS:
+        problems.append("ALLOWED_ORIGINS must list your website address (not *)")
+    if not os.getenv("FITSENSE_SECRET_KEY"):
+        problems.append("FITSENSE_SECRET_KEY must be set (used to encrypt saved Razorpay/WhatsApp keys)")
+    if problems:
+        raise SystemExit("UNSAFE PRODUCTION SETUP:\n - " + "\n - ".join(problems))
+
+
+_startup_checks()
 
 
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# ---------------- encryption of saved gym keys (Razorpay / WhatsApp secrets) ----------------
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except Exception:           # library missing: keys stay readable in the database (install `cryptography`!)
+    Fernet = None
+    InvalidToken = Exception
+    print("WARNING: the 'cryptography' package is not installed, so gym keys are NOT encrypted. Run: pip install cryptography")
+
+ENC_PREFIX = "enc1:"
+_FERNET = None
+
+
+def _fernet():
+    """Key comes from FITSENSE_SECRET_KEY, otherwise a key file next to the database (created automatically)."""
+    global _FERNET
+    if _FERNET is not None or Fernet is None:
+        return _FERNET
+    key = os.getenv("FITSENSE_SECRET_KEY", "").strip()
+    if not key:
+        path = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "secret.key")
+        if os.path.exists(path):
+            key = open(path).read().strip()
+        else:
+            key = Fernet.generate_key().decode()
+            with open(path, "w") as f:
+                f.write(key)
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
+    _FERNET = Fernet(key.encode())
+    return _FERNET
+
+
+def enc(value):
+    value = value or ""
+    if not value or value.startswith(ENC_PREFIX) or _fernet() is None:
+        return value
+    return ENC_PREFIX + _fernet().encrypt(value.encode()).decode()
+
+
+def dec(value):
+    value = value or ""
+    if not value.startswith(ENC_PREFIX):
+        return value
+    try:
+        return _fernet().decrypt(value[len(ENC_PREFIX):].encode()).decode()
+    except Exception:
+        print("WARNING: could not decrypt a saved key (wrong FITSENSE_SECRET_KEY?)")
+        return ""
+
+
+SECRET_COLS = ("razorpay_key_secret", "razorpay_webhook_secret", "whatsapp_token")
+
+
+def _encrypt_existing():
+    """One-time upgrade: any plain-text key already in the database becomes encrypted."""
+    if _fernet() is None:
+        return
+    with db() as c:
+        for g in c.execute("SELECT id, razorpay_key_secret, razorpay_webhook_secret, whatsapp_token FROM gyms").fetchall():
+            for col in SECRET_COLS:
+                if g[col] and not g[col].startswith(ENC_PREFIX):
+                    c.execute(f"UPDATE gyms SET {col}=? WHERE id=?", (enc(g[col]), g["id"]))
 
 
 def _add_col(c, table, col, ddl):
@@ -239,6 +357,10 @@ def init_db():
         _add_col(c, "gyms", "sub_amount", "INTEGER NOT NULL DEFAULT 0")
         _add_col(c, "gyms", "sub_days", "INTEGER NOT NULL DEFAULT 30")
         _add_col(c, "gyms", "paid_until", "TEXT")
+        _add_col(c, "members", "face_consent", "TEXT")
+        c.execute("""CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, gym_id INTEGER, actor TEXT, action TEXT NOT NULL, ip TEXT, detail TEXT)""")
+        c.execute("DELETE FROM audit_log WHERE ts < ?", ((datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d %H:%M:%S"),))
         c.execute("UPDATE members SET no=id WHERE no IS NULL")          # keeps old codes like M001
         for r in c.execute("SELECT id FROM members WHERE qr_token IS NULL").fetchall():
             c.execute("UPDATE members SET qr_token=? WHERE id=?", (secrets.token_hex(6), r["id"]))
@@ -266,6 +388,7 @@ def today_str():
 
 
 init_db()
+_encrypt_existing()
 
 
 def get_setting(key):
@@ -398,7 +521,59 @@ def save_lead(gym_id, name, phone, note=""):
 
 # ---------------- PINs, sessions, lockouts ----------------
 SESSION_SECONDS = 12 * 3600
-SESSIONS = {}   # token -> {"exp", "role", "gym_id", "member_id"}   (everyone is logged out when the server restarts)
+
+
+class SessionStore:
+    """Login sessions kept in the database (only a hash of the token is stored), so a restart does not log everyone out."""
+
+    def __init__(self):
+        with db() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, exp REAL NOT NULL, role TEXT NOT NULL, gym_id INTEGER, member_id INTEGER)")
+
+    @staticmethod
+    def _h(token):
+        return hashlib.sha256(str(token).encode()).hexdigest()
+
+    @staticmethod
+    def _row(r):
+        return {"exp": r["exp"], "role": r["role"], "gym_id": r["gym_id"], "member_id": r["member_id"]}
+
+    def get(self, token, default=None):
+        if not token:
+            return default
+        with db() as c:
+            r = c.execute("SELECT * FROM sessions WHERE token_hash=?", (self._h(token),)).fetchone()
+        return self._row(r) if r else default
+
+    def __setitem__(self, token, s):
+        with db() as c:
+            c.execute("INSERT OR REPLACE INTO sessions (token_hash, exp, role, gym_id, member_id) VALUES (?,?,?,?,?)",
+                      (self._h(token), s["exp"], s["role"], s.get("gym_id"), s.get("member_id")))
+
+    def pop(self, token, default=None):
+        if token:
+            with db() as c:
+                c.execute("DELETE FROM sessions WHERE token_hash=?", (self._h(token),))
+        return default
+
+    def purge(self):
+        with db() as c:
+            c.execute("DELETE FROM sessions WHERE exp < ?", (time.time(),))
+
+    def drop_where(self, test, conn=None):
+        """Logs out every session matching `test`. Pass `conn` when called inside an open database transaction."""
+        def run(c):
+            for r in c.execute("SELECT * FROM sessions").fetchall():
+                if test(self._row(r)):
+                    c.execute("DELETE FROM sessions WHERE token_hash=?", (r["token_hash"],))
+        if conn is not None:
+            run(conn)
+        else:
+            with db() as c:
+                run(c)
+
+
+SESSIONS = SessionStore()
 LOCKS = {}      # lock key -> {"count", "until"}
 HITS = {}       # rate-limit key -> [timestamps]
 
@@ -420,6 +595,47 @@ def random_pin(n):
     return "".join(secrets.choice("0123456789") for _ in range(n))
 
 
+SECRET_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+COMMON_PASSWORDS = {"password1", "password123", "12345678a", "admin1234", "qwerty123", "abcd1234", "abc12345", "welcome123", "fitsense123", "gym12345"}
+
+
+def random_secret(n=10):
+    """Random owner password with letters and numbers (shown once to the admin)."""
+    while True:
+        pw = "".join(secrets.choice(SECRET_ALPHABET) for _ in range(n))
+        if re.search(r"[A-Za-z]", pw) and re.search(r"\d", pw):
+            return pw
+
+
+def check_secret_format(pw):
+    """Owner / admin passwords are stronger than member PINs: 8-64 characters, with letters and numbers."""
+    if (not isinstance(pw, str) or not (8 <= len(pw) <= 64) or not re.search(r"[A-Za-z]", pw)
+            or not re.search(r"\d", pw) or pw.lower() in COMMON_PASSWORDS):
+        raise HTTPException(400, "Password must be 8 to 64 characters and contain both letters and numbers")
+
+
+def client_ip(request):
+    if request is None:
+        return ""
+    if TRUST_PROXY:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            return xff.split(",")[-1].strip()[:64]      # the last entry is the one added by our own proxy (cannot be faked)
+    return request.client.host if request.client else ""
+
+
+def audit(action, request=None, gym_id=None, actor="", detail=""):
+    """Security log: who did what, from where (visible to the admin)."""
+    ip = client_ip(request)
+    print(f"AUDIT {action} gym={gym_id} actor={actor} ip={ip} {detail}")
+    try:
+        with db() as c:
+            c.execute("INSERT INTO audit_log (ts, gym_id, actor, action, ip, detail) VALUES (?,?,?,?,?,?)",
+                      (now_str(), gym_id, actor, action, ip, str(detail)[:300]))
+    except Exception as e:
+        print("AUDIT ERROR:", repr(e))
+
+
 def check_pin_format(pin):
     if not isinstance(pin, str) or not re.fullmatch(r"\d{4,8}", pin):
         raise HTTPException(400, "PIN must be 4 to 8 digits (numbers only)")
@@ -432,11 +648,13 @@ def lock_check(key):
 
 
 def lock_fail(key, limit=5, seconds=60):
-    e = LOCKS.setdefault(key, {"count": 0, "until": 0})
+    """After `limit` wrong tries the key is locked; every further lock lasts twice as long (up to 1 hour)."""
+    e = LOCKS.setdefault(key, {"count": 0, "until": 0, "level": 0})
     e["count"] += 1
     if e["count"] >= limit:
         e["count"] = 0
-        e["until"] = time.time() + seconds
+        e["until"] = time.time() + min(seconds * (2 ** e["level"]), 3600)
+        e["level"] = min(e["level"] + 1, 6)
 
 
 def lock_clear(key):
@@ -454,8 +672,7 @@ def rate_limit(key, limit, window=60):
 
 def new_session(role, gym_id=None, member_id=None):
     now = time.time()
-    for t in [t for t, s in SESSIONS.items() if s["exp"] < now]:
-        SESSIONS.pop(t, None)
+    SESSIONS.purge()
     token = secrets.token_urlsafe(32)
     SESSIONS[token] = {"exp": now + SESSION_SECONDS, "role": role, "gym_id": gym_id, "member_id": member_id}
     return token
@@ -705,7 +922,7 @@ def public_gym(code: str):
 
 @app.post("/sales-agent")
 async def sales_agent(data: dict, request: Request):
-    rate_limit("chat:" + (request.client.host if request.client else "x"), 20)
+    rate_limit("chat:" + client_ip(request), 20)
     g = get_gym_by_code(data.get("gym", ""))
     if not g or g["status"] != "active" or billing_info(g)["state"] == "expired":
         raise HTTPException(404, "Gym not found")
@@ -789,7 +1006,7 @@ def admin_setup(data: dict):
     if _admin_configured():
         raise HTTPException(400, "Admin PIN is already set")
     pin = str(data.get("pin", ""))
-    check_pin_format(pin)
+    check_secret_format(pin)
     salt, h = make_pin_hash(pin)
     set_setting("admin_salt", salt)
     set_setting("admin_hash", h)
@@ -797,7 +1014,9 @@ def admin_setup(data: dict):
 
 
 @app.post("/admin/login")
-def admin_login(data: dict):
+def admin_login(data: dict, request: Request):
+    ipk = "ip:" + client_ip(request)
+    lock_check(ipk)
     lock_check("admin")
     pin = str(data.get("pin", ""))
     if SUPERADMIN_PIN:
@@ -808,8 +1027,11 @@ def admin_login(data: dict):
         ok = check_pin_ok(pin, get_setting("admin_salt"), get_setting("admin_hash"))
     if not ok:
         lock_fail("admin")
-        raise HTTPException(401, "Incorrect PIN")
+        lock_fail(ipk, 15, 300)
+        audit("admin_login_failed", request, None, "admin")
+        raise HTTPException(401, "Incorrect password")
     lock_clear("admin")
+    audit("admin_login", request, None, "admin")
     return {"token": new_session("admin")}
 
 
@@ -820,7 +1042,7 @@ def admin_change(data: dict, s: dict = Depends(require_admin)):
     if not check_pin_ok(str(data.get("old", "")), get_setting("admin_salt"), get_setting("admin_hash")):
         raise HTTPException(400, "Current PIN is incorrect")
     new = str(data.get("new", ""))
-    check_pin_format(new)
+    check_secret_format(new)
     salt, h = make_pin_hash(new)
     set_setting("admin_salt", salt)
     set_setting("admin_hash", h)
@@ -828,27 +1050,34 @@ def admin_change(data: dict, s: dict = Depends(require_admin)):
 
 
 @app.post("/auth/login")
-def owner_login(data: dict):
-    """Gym owner login: gym code + owner PIN."""
+def owner_login(data: dict, request: Request):
+    """Gym owner login: gym code + owner password."""
     code = norm_code(data.get("code", ""))
     key = f"owner:{code}"
+    ipk = "ip:" + client_ip(request)
+    lock_check(ipk)
     lock_check(key)
     g = get_gym_by_code(code)
     if not g or not check_pin_ok(str(data.get("pin", "")), g["pin_salt"], g["pin_hash"]):
         lock_fail(key)
-        raise HTTPException(401, "Incorrect gym code or PIN")
+        lock_fail(ipk, 15, 300)
+        audit("owner_login_failed", request, g["id"] if g else None, "owner", f"code={code}")
+        raise HTTPException(401, "Incorrect gym code or password")
     if g["status"] != "active":
         raise HTTPException(403, "This gym account is suspended. Please contact support.")
     lock_clear(key)
+    audit("owner_login", request, g["id"], "owner")
     return {"token": new_session("owner", g["id"]), "gym": gym_private(g)}
 
 
 @app.post("/member/login")
-def member_login(data: dict):
+def member_login(data: dict, request: Request):
     """Member login: gym code + member ID (like M001) + PIN."""
     code = norm_code(data.get("code", ""))
     no = parse_member_no(data.get("memberId", ""))
     key = f"member:{code}:{no}"
+    ipk = "ip:" + client_ip(request)
+    lock_check(ipk)
     lock_check(key)
     g = get_gym_by_code(code)
     r = None
@@ -857,9 +1086,12 @@ def member_login(data: dict):
             r = c.execute("SELECT * FROM members WHERE gym_id=? AND no=?", (g["id"], no)).fetchone()
     if not g or not r or not r["pin_hash"]:
         lock_fail(key, 5, 300)
+        lock_fail(ipk, 15, 300)
         raise HTTPException(401, "Incorrect gym code, member ID or PIN. If you have no PIN yet, ask the gym.")
     if not check_pin_ok(str(data.get("pin", "")), r["pin_salt"], r["pin_hash"]):
         lock_fail(key, 5, 300)
+        lock_fail(ipk, 15, 300)
+        audit("member_login_failed", request, g["id"], "member", f"member={no}")
         raise HTTPException(401, "Incorrect gym code, member ID or PIN. If you have no PIN yet, ask the gym.")
     if g["status"] != "active":
         raise HTTPException(403, "This gym account is suspended. Please contact the gym.")
@@ -891,15 +1123,16 @@ def auth_me(x_auth_token: str = Header(default="")):
 
 
 @app.post("/auth/change")
-def owner_change_pin(data: dict, s: dict = Depends(require_owner)):
+def owner_change_pin(data: dict, request: Request, s: dict = Depends(require_owner)):
     g = get_gym(s["gym_id"])
     if not check_pin_ok(str(data.get("old", "")), g["pin_salt"], g["pin_hash"]):
-        raise HTTPException(400, "Current PIN is incorrect")
+        raise HTTPException(400, "Current password is incorrect")
     new = str(data.get("new", ""))
-    check_pin_format(new)
+    check_secret_format(new)
     salt, h = make_pin_hash(new)
     with db() as c:
         c.execute("UPDATE gyms SET pin_salt=?, pin_hash=?, pin_temp=0 WHERE id=?", (salt, h, g["id"]))
+    audit("owner_password_changed", request, g["id"], "owner")
     return {"ok": True}
 
 
@@ -940,14 +1173,14 @@ def admin_list_gyms(s: dict = Depends(require_admin)):
 
 
 @app.post("/admin/gyms")
-def admin_create_gym(data: dict, s: dict = Depends(require_admin)):
+def admin_create_gym(data: dict, request: Request, s: dict = Depends(require_admin)):
     name = str(data.get("name", "")).strip()
     if len(name) < 2:
         raise HTTPException(400, "Gym name is required")
     code = norm_code(data.get("code") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-"))
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,23}", code):
         raise HTTPException(400, "Gym code must be 3-24 characters: letters, numbers and dashes")
-    pin = random_pin(6)
+    pin = random_secret(10)
     salt, h = make_pin_hash(pin)
     phone = re.sub(r"\D", "", str(data.get("ownerPhone", "")))[-10:]
     try:
@@ -960,40 +1193,44 @@ def admin_create_gym(data: dict, s: dict = Depends(require_admin)):
             g = c.execute("SELECT * FROM gyms WHERE id=?", (cur.lastrowid,)).fetchone()
     except sqlite3.IntegrityError:
         raise HTTPException(409, "This gym code is already taken")
+    audit("gym_created", request, g["id"], "admin", f"code={code}")
     return {"gym": gym_private(g), "ownerPin": pin}
 
 
 @app.patch("/admin/gyms/{gym_id}")
-def admin_update_gym(gym_id: int, data: dict, s: dict = Depends(require_admin)):
+def admin_update_gym(gym_id: int, data: dict, request: Request, s: dict = Depends(require_admin)):
     g = get_gym(gym_id)
     if not g:
         raise HTTPException(404, "Gym not found")
+    status_changed = None
     with db() as c:
         if "status" in data:
             if data["status"] not in ("active", "suspended"):
                 raise HTTPException(400, "Invalid status")
             c.execute("UPDATE gyms SET status=? WHERE id=?", (data["status"], gym_id))
+            status_changed = data["status"]
             if data["status"] == "suspended":
-                for t in [t for t, x in SESSIONS.items() if x.get("gym_id") == gym_id]:
-                    SESSIONS.pop(t, None)
+                SESSIONS.drop_where(lambda x: x.get("gym_id") == gym_id, conn=c)
         if str(data.get("name", "")).strip():
             c.execute("UPDATE gyms SET name=? WHERE id=?", (str(data["name"]).strip(), gym_id))
         for k, col in (("ownerName", "owner_name"), ("ownerPhone", "owner_phone")):
             if k in data:
                 c.execute(f"UPDATE gyms SET {col}=? WHERE id=?", (str(data[k]).strip(), gym_id))
+    if status_changed:
+        audit("gym_" + status_changed, request, gym_id, "admin")
     return gym_private(get_gym(gym_id))
 
 
 @app.post("/admin/gyms/{gym_id}/reset-owner-pin")
-def admin_reset_owner_pin(gym_id: int, s: dict = Depends(require_admin)):
+def admin_reset_owner_pin(gym_id: int, request: Request, s: dict = Depends(require_admin)):
     if not get_gym(gym_id):
         raise HTTPException(404, "Gym not found")
-    pin = random_pin(6)
+    audit("owner_password_reset", request, gym_id, "admin")
+    pin = random_secret(10)
     salt, h = make_pin_hash(pin)
     with db() as c:
         c.execute("UPDATE gyms SET pin_salt=?, pin_hash=?, pin_temp=1 WHERE id=?", (salt, h, gym_id))
-    for t in [t for t, x in SESSIONS.items() if x.get("role") == "owner" and x.get("gym_id") == gym_id]:
-        SESSIONS.pop(t, None)
+    SESSIONS.drop_where(lambda x: x.get("role") == "owner" and x.get("gym_id") == gym_id)
     return {"ownerPin": pin}
 
 
@@ -1022,10 +1259,11 @@ def get_gym_settings(s: dict = Depends(require_owner)):
 
 
 @app.put("/gym/settings")
-def put_gym_settings(data: dict, s: dict = Depends(require_owner)):
+def put_gym_settings(data: dict, request: Request, s: dict = Depends(require_owner)):
     """Fields that are missing (or empty for secrets) stay unchanged. clear=["razorpay"|"whatsapp"] removes saved keys."""
     gid = s["gym_id"]
     sets = {}
+    changed_keys = False
     if "name" in data:
         if len(str(data["name"]).strip()) < 2:
             raise HTTPException(400, "Gym name is required")
@@ -1041,7 +1279,8 @@ def put_gym_settings(data: dict, s: dict = Depends(require_owner)):
             sets[col] = str(data[k]).strip()
     for k, col in (("razorpayKeySecret", "razorpay_key_secret"), ("razorpayWebhookSecret", "razorpay_webhook_secret"), ("whatsappToken", "whatsapp_token")):
         if str(data.get(k, "")).strip():
-            sets[col] = str(data[k]).strip()
+            sets[col] = enc(str(data[k]).strip())
+            changed_keys = True
     clear = data.get("clear") or []
     if "razorpay" in clear:
         sets.update(razorpay_key_id="", razorpay_key_secret="", razorpay_webhook_secret="")
@@ -1050,6 +1289,8 @@ def put_gym_settings(data: dict, s: dict = Depends(require_owner)):
     if sets:
         with db() as c:
             c.execute("UPDATE gyms SET " + ", ".join(f"{k}=?" for k in sets) + " WHERE id=?", (*sets.values(), gid))
+    if changed_keys or clear:
+        audit("owner_keys_changed", request, gid, "owner", "payment/WhatsApp keys updated or cleared")
     return gym_private(get_gym(gid))
 
 
@@ -1136,8 +1377,7 @@ def reset_member_pin(member_id: int, s: dict = Depends(require_owner)):
     with db() as c:
         _own_member(c, s["gym_id"], member_id)
         c.execute("UPDATE members SET pin_salt=?, pin_hash=? WHERE id=?", (salt, h, member_id))
-    for t in [t for t, x in SESSIONS.items() if x.get("role") == "member" and x.get("member_id") == member_id]:
-        SESSIONS.pop(t, None)
+    SESSIONS.drop_where(lambda x: x.get("role") == "member" and x.get("member_id") == member_id)
     return {"pin": pin}
 
 
@@ -1175,8 +1415,7 @@ def _delete_member(c, gym_id, member_id):
     c.execute("DELETE FROM payment_links WHERE member_id=? AND gym_id=?", (member_id, gym_id))
     c.execute("DELETE FROM reminders WHERE member_id=? AND gym_id=?", (member_id, gym_id))
     c.execute("DELETE FROM members WHERE id=? AND gym_id=?", (member_id, gym_id))
-    for t in [t for t, x in SESSIONS.items() if x.get("role") == "member" and x.get("member_id") == member_id]:
-        SESSIONS.pop(t, None)
+    SESSIONS.drop_where(lambda x: x.get("role") == "member" and x.get("member_id") == member_id, conn=c)
 
 
 @app.delete("/members/{member_id}")
@@ -1187,13 +1426,14 @@ def delete_member(member_id: int, s: dict = Depends(require_owner)):
 
 
 @app.post("/me/delete")
-def me_delete(data: dict, s: dict = Depends(require_member)):
+def me_delete(data: dict, request: Request, s: dict = Depends(require_member)):
     """A member deletes their own account (needs their PIN)."""
     with db() as c:
         r = c.execute("SELECT * FROM members WHERE id=? AND gym_id=?", (s["member_id"], s["gym_id"])).fetchone()
         if not r or not check_pin_ok(str(data.get("pin", "")), r["pin_salt"], r["pin_hash"]):
             raise HTTPException(400, "Incorrect PIN")
         _delete_member(c, s["gym_id"], r["id"])
+    audit("member_self_deleted", request, s["gym_id"], "member", f"member_id={s['member_id']}")
     return {"ok": True}
 
 
@@ -1313,6 +1553,8 @@ def list_faces(s: dict = Depends(require_owner)):
 
 @app.post("/members/{member_id}/face")
 def add_face(member_id: int, data: dict, s: dict = Depends(require_owner)):
+    if data.get("consent") is not True:
+        raise HTTPException(400, "The member's consent is required before saving face data")
     desc = data.get("descriptor")
     if not isinstance(desc, list) or len(desc) != 128 or not all(isinstance(x, (int, float)) for x in desc):
         raise HTTPException(400, "Invalid face descriptor")
@@ -1321,14 +1563,14 @@ def add_face(member_id: int, data: dict, s: dict = Depends(require_owner)):
         faces = json.loads(r["face"]) if r["face"] else []
         faces.append([round(float(x), 6) for x in desc])
         faces = faces[-MAX_FACES_PER_MEMBER:]
-        c.execute("UPDATE members SET face=? WHERE id=?", (json.dumps(faces), member_id))
+        c.execute("UPDATE members SET face=?, face_consent=COALESCE(face_consent, ?) WHERE id=?", (json.dumps(faces), now_str(), member_id))
     return {"faceCount": len(faces)}
 
 
 @app.delete("/members/{member_id}/face")
 def clear_face(member_id: int, s: dict = Depends(require_owner)):
     with db() as c:
-        c.execute("UPDATE members SET face=NULL WHERE id=? AND gym_id=?", (member_id, s["gym_id"]))
+        c.execute("UPDATE members SET face=NULL, face_consent=NULL WHERE id=? AND gym_id=?", (member_id, s["gym_id"]))
     return {"faceCount": 0}
 
 
@@ -1366,7 +1608,7 @@ def _create_payment_link(g, member, plan):
         "notes": {"member_id": str(member["id"]), "plan": plan, "gym": g["code"]},
     }
     try:
-        resp = httpx.post(f"{RAZORPAY_API}/payment_links", json=body, auth=(g["razorpay_key_id"], g["razorpay_key_secret"]), timeout=20)
+        resp = httpx.post(f"{RAZORPAY_API}/payment_links", json=body, auth=(g["razorpay_key_id"], dec(g["razorpay_key_secret"])), timeout=20)
     except Exception as e:
         print("RAZORPAY ERROR:", repr(e))
         raise HTTPException(502, "Could not reach Razorpay. Please try again.")
@@ -1417,7 +1659,7 @@ async def _handle_webhook(request: Request, g):
         raise HTTPException(503, "Webhook secret is not configured")
     raw = await request.body()
     sig = request.headers.get("x-razorpay-signature", "")
-    expected = hmac.new(g["razorpay_webhook_secret"].encode(), raw, hashlib.sha256).hexdigest()
+    expected = hmac.new(dec(g["razorpay_webhook_secret"]).encode(), raw, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, sig):
         raise HTTPException(400, "Invalid signature")
     try:
@@ -1454,7 +1696,7 @@ def _refresh_link(g, link):
     """Ask Razorpay whether a link is paid (used when the webhook is not set up)."""
     if link["status"] != "paid" and razorpay_ready(g):
         try:
-            resp = httpx.get(f"{RAZORPAY_API}/payment_links/{link['rp_id']}", auth=(g["razorpay_key_id"], g["razorpay_key_secret"]), timeout=20)
+            resp = httpx.get(f"{RAZORPAY_API}/payment_links/{link['rp_id']}", auth=(g["razorpay_key_id"], dec(g["razorpay_key_secret"])), timeout=20)
             resp.raise_for_status()
             status = resp.json().get("status")
         except Exception as e:
@@ -1535,7 +1777,7 @@ def _send_whatsapp_template(g, phone, template, params):
             "components": [{"type": "body", "parameters": [{"type": "text", "text": str(p)} for p in params]}],
         },
     }
-    resp = httpx.post(url, json=body, headers={"Authorization": f"Bearer {g['whatsapp_token']}"}, timeout=20)
+    resp = httpx.post(url, json=body, headers={"Authorization": f"Bearer {dec(g['whatsapp_token'])}"}, timeout=20)
     if resp.status_code >= 400:
         try:
             err = resp.json().get("error", {}).get("message", "")
@@ -1821,7 +2063,7 @@ def admin_set_billing(gym_id: int, data: dict, s: dict = Depends(require_admin))
 
 
 @app.post("/admin/gyms/{gym_id}/billing/mark-paid")
-def admin_mark_paid(gym_id: int, data: dict = None, s: dict = Depends(require_admin)):
+def admin_mark_paid(gym_id: int, request: Request, data: dict = None, s: dict = Depends(require_admin)):
     """Record an offline payment (cash / UPI) and extend the subscription."""
     data = data or {}
     g = get_gym(gym_id)
@@ -1838,6 +2080,7 @@ def admin_mark_paid(gym_id: int, data: dict = None, s: dict = Depends(require_ad
         raise HTTPException(400, "Invalid amount or days")
     with db() as c:
         _extend_subscription(c, gym_id, days, amount, "manual")
+    audit("subscription_marked_paid", request, gym_id, "admin", f"amount={amount} days={days}")
     return gym_private(get_gym(gym_id))
 
 
@@ -1860,7 +2103,7 @@ def admin_sub_refresh(gym_id: int, s: dict = Depends(require_admin)):
 
 
 @app.delete("/admin/gyms/{gym_id}")
-def admin_delete_gym(gym_id: int, confirm: str = "", s: dict = Depends(require_admin)):
+def admin_delete_gym(gym_id: int, request: Request, confirm: str = "", s: dict = Depends(require_admin)):
     """Permanently deletes a gym and ALL its data. The gym code must be passed as ?confirm=CODE."""
     g = get_gym(gym_id)
     if not g:
@@ -1871,6 +2114,74 @@ def admin_delete_gym(gym_id: int, confirm: str = "", s: dict = Depends(require_a
         for t in ("members", "leads", "payments", "payment_links", "reminders", "events", "announcements", "sub_links"):
             c.execute(f"DELETE FROM {t} WHERE gym_id=?", (gym_id,))
         c.execute("DELETE FROM gyms WHERE id=?", (gym_id,))
-    for t in [t for t, x in SESSIONS.items() if x.get("gym_id") == gym_id]:
-        SESSIONS.pop(t, None)
+    SESSIONS.drop_where(lambda x: x.get("gym_id") == gym_id)
+    audit("gym_deleted", request, None, "admin", f"code={g['code']}")
     return {"ok": True}
+
+
+
+# =====================================================================
+#  SECURITY: backups and audit log (admin only)
+# =====================================================================
+def make_backup():
+    """Consistent copy of the database (safe while the app is running). Old copies beyond BACKUP_KEEP are removed.
+    The encryption key is NOT inside the backup."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    path = os.path.join(BACKUP_DIR, f"fitsense-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db")
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    files = sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith("fitsense-") and f.endswith(".db"))
+    for old in files[:-BACKUP_KEEP] if BACKUP_KEEP > 0 else []:
+        try:
+            os.remove(os.path.join(BACKUP_DIR, old))
+        except Exception:
+            pass
+    return path
+
+
+def _backup_loop():
+    while True:
+        try:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            today = datetime.now().strftime("%Y%m%d")
+            if not any(f.startswith("fitsense-" + today) for f in os.listdir(BACKUP_DIR)):
+                print("Daily backup:", make_backup())
+        except Exception as e:
+            print("BACKUP ERROR:", repr(e))
+        time.sleep(3600)
+
+
+if not os.getenv("FITSENSE_NO_SCHEDULER"):
+    threading.Thread(target=_backup_loop, daemon=True).start()
+
+
+@app.get("/admin/backups")
+def admin_list_backups(s: dict = Depends(require_admin)):
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    out = []
+    for f in sorted(os.listdir(BACKUP_DIR), reverse=True):
+        if f.startswith("fitsense-") and f.endswith(".db"):
+            out.append({"name": f, "bytes": os.path.getsize(os.path.join(BACKUP_DIR, f))})
+    return out
+
+
+@app.get("/admin/backup/download")
+def admin_download_backup(request: Request, s: dict = Depends(require_admin)):
+    """Makes a fresh backup and sends it, so you always have a copy outside the server."""
+    from fastapi.responses import FileResponse
+    path = make_backup()
+    audit("backup_downloaded", request, None, "admin", os.path.basename(path))
+    return FileResponse(path, media_type="application/octet-stream", filename=os.path.basename(path))
+
+
+@app.get("/admin/audit")
+def admin_audit(limit: int = 100, s: dict = Depends(require_admin)):
+    limit = max(1, min(int(limit), 500))
+    with db() as c:
+        rows = c.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]

@@ -1,8 +1,12 @@
-
-.venv*/
+.venv/
 __pycache__/
-*.pyc
 node_modules/
 .env
 *.db
 frontend/build/
+
+# security: encryption key and database backups must never be committed
+secret.key
+*.key
+backups/
+backend/backups/

@@ -93,7 +93,7 @@ function SettingsPanel({ gym, onSaved }) {
         </div>
       </div>
 
-      <ChangePin path="/auth/change" />
+      <ChangePin path="/auth/change" secret />
     </div>
   );
 }

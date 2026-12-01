@@ -125,3 +125,6 @@ Built by Aayush Jhinjhal — [GitHub](https://github.com/Aayushjhinjha)
 - **Install as app (PWA):** works on the online https site, free.
 - **Legal pages:** `privacy.html`, `terms.html`, `delete-account.html` in `frontend/public` - fill the `[PLACEHOLDERS]` first.
 - **Account deletion:** members delete themselves in the app; admin can delete a whole gym.
+
+## Security hardening (Dec 2026)
+Owner/admin passwords (8+ chars), encrypted gym keys, database sessions, IP + progressive lockouts, security headers, security log, daily backups with download, face-data consent, production-mode checks. Details and checklist: DEPLOY.md > Security. Install the new package once: `pip install cryptography`.

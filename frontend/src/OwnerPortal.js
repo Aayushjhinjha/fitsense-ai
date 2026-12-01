@@ -44,11 +44,11 @@ function OwnerLogin({ auth }) {
       <form onSubmit={submit} style={{ ...card, textAlign: 'center' }}>
         <div style={{ fontSize: '40px' }}>📊</div>
         <h2 style={{ color: C.main, margin: '8px 0' }}>Gym owner login</h2>
-        <p style={{ color: '#888', fontSize: '13px' }}>Enter the gym code and PIN you received.</p>
+        <p style={{ color: '#888', fontSize: '13px' }}>Enter the gym code and password you received.</p>
         {msg && <div style={errBox}>{msg}</div>}
         <input placeholder="Gym code" autoCapitalize="none" autoComplete="off" value={code} onChange={e => setCode(e.target.value)} style={{ ...input, marginBottom: '10px', textAlign: 'center' }} />
-        <input type="password" inputMode="numeric" autoComplete="off" placeholder="PIN" value={pin} onChange={e => setPin(e.target.value)}
-          style={{ ...input, fontSize: '18px', textAlign: 'center', letterSpacing: '6px', marginBottom: '10px' }} />
+        <input type="password" autoComplete="current-password" placeholder="Password" value={pin} onChange={e => setPin(e.target.value)}
+          style={{ ...input, fontSize: '18px', textAlign: 'center', marginBottom: '10px' }} />
         <button type="submit" disabled={busy || !code || !pin} style={{ ...btn(), width: '100%', padding: '12px' }}>Unlock</button>
         <div style={{ marginTop: '14px', fontSize: '12px' }}><a href="#/" style={{ color: C.main }}>I am a member</a></div>
       </form>
@@ -90,7 +90,7 @@ function OwnerPortal() {
       )}
       {gym.pinTemp && (
         <div style={{ background: '#fff3cd', color: '#856404', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', marginBottom: '14px' }}>
-          You are using a temporary PIN. <button onClick={() => goTab('settings')} style={{ background: 'none', border: 'none', color: '#856404', textDecoration: 'underline', cursor: 'pointer', fontWeight: 'bold' }}>Change it now</button>
+          You are using a temporary password. <button onClick={() => goTab('settings')} style={{ background: 'none', border: 'none', color: '#856404', textDecoration: 'underline', cursor: 'pointer', fontWeight: 'bold' }}>Change it now</button>
         </div>
       )}
       {tab === 'dash' && <OwnerDashboard gym={gym} />}

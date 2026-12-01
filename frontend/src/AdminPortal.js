@@ -2,11 +2,12 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { call, portalLinks, waLink } from './api';
 import { useAuth } from './auth';
 import InstallButton from './InstallButton';
+import SecurityPanel from './SecurityPanel';
 import { Shell, card, input, btn, ghost, errBox, okBox, Field, Badge, copyText, C } from './ui';
 
 function credentialsText(g, pin) {
   const l = portalLinks(g.code);
-  return `Your ${g.name} account is ready!\n\nOwner login: ${l.owner}\nGym code: ${g.code}\nOwner PIN: ${pin} (please change it after your first login)\n\nMember app link (share with your members): ${l.member}\nVisitor page: ${l.visitor}`;
+  return `Your ${g.name} account is ready!\n\nOwner login: ${l.owner}\nGym code: ${g.code}\nOwner password: ${pin} (please change it after your first login)\n\nMember app link (share with your members): ${l.member}\nVisitor page: ${l.visitor}`;
 }
 
 const STATE = { free: ['FREE', '#eee', '#666'], active: ['ACTIVE', C.soft, C.dark], past_due: ['PAYMENT DUE', '#fff3cd', '#856404'], expired: ['EXPIRED', '#ffe0e0', '#c00'] };
@@ -98,17 +99,17 @@ function AdminLogin({ auth }) {
     <Shell title="FitSense AI" subtitle="Platform admin">
       <form onSubmit={submit} style={{ ...card, textAlign: 'center' }}>
         <div style={{ fontSize: '40px' }}>🛡️</div>
-        <h2 style={{ color: C.main, margin: '8px 0' }}>{status && !status.configured ? 'Create the admin PIN' : 'Admin login'}</h2>
+        <h2 style={{ color: C.main, margin: '8px 0' }}>{status && !status.configured ? 'Create the admin password' : 'Admin login'}</h2>
         <p style={{ color: '#888', fontSize: '13px' }}>
           {status && !status.configured
-            ? 'First time: choose a PIN (4 to 8 digits). On an online server, set SUPERADMIN_PIN in the server settings instead.'
+            ? 'First time: choose a password (8 or more characters, letters and numbers). On an online server, set SUPERADMIN_PIN in the server settings instead.'
             : 'This area is only for the platform owner. Gym owners use their own login.'}
         </p>
         {msg && <div style={errBox}>{msg}</div>}
-        <input type="password" inputMode="numeric" autoComplete="off" placeholder="PIN" value={pin} onChange={e => setPin(e.target.value)}
-          style={{ ...input, fontSize: '18px', textAlign: 'center', letterSpacing: '6px', marginBottom: '10px' }} />
+        <input type="password" autoComplete="current-password" placeholder="Password" value={pin} onChange={e => setPin(e.target.value)}
+          style={{ ...input, fontSize: '18px', textAlign: 'center', marginBottom: '10px' }} />
         <button type="submit" disabled={busy || !status || !pin} style={{ ...btn(), width: '100%', padding: '12px' }}>
-          {status && !status.configured ? 'Set PIN' : 'Unlock'}
+          {status && !status.configured ? 'Set password' : 'Unlock'}
         </button>
       </form>
     </Shell>
@@ -159,10 +160,10 @@ function AdminPortal() {
   };
 
   const resetPin = async (g) => {
-    if (!window.confirm(`Create a new owner PIN for ${g.name}? The old PIN stops working.`)) return;
+    if (!window.confirm(`Create a new owner password for ${g.name}? The old password stops working.`)) return;
     try {
       const d = await call(`/admin/gyms/${g.id}/reset-owner-pin`, { method: 'POST' });
-      setCreated({ gym: g, pin: d.ownerPin, title: 'New owner PIN' });
+      setCreated({ gym: g, pin: d.ownerPin, title: 'New owner password' });
     } catch (err) { setError(err.message); }
   };
 
@@ -188,9 +189,9 @@ function AdminPortal() {
           <h3 style={{ margin: '0 0 8px', color: C.main }}>{created.title}: {created.gym.name}</h3>
           <div style={{ fontSize: '14px', lineHeight: 1.9 }}>
             Gym code: <b>{created.gym.code}</b><br />
-            Owner PIN: <b style={{ fontSize: '20px', letterSpacing: '3px' }}>{created.pin}</b>
+            Owner password: <b style={{ fontSize: '20px', letterSpacing: '1px', userSelect: 'all' }}>{created.pin}</b>
           </div>
-          <div style={{ fontSize: '12px', color: '#c00', margin: '8px 0' }}>Save this PIN now — it is shown only once. The owner must change it after the first login.</div>
+          <div style={{ fontSize: '12px', color: '#c00', margin: '8px 0' }}>Save this password now — it is shown only once. The owner must change it after the first login.</div>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             <button style={btn()} onClick={async () => { await copyText(credentialsText(created.gym, created.pin)); setCopied(true); setTimeout(() => setCopied(false), 2000); }}>{copied ? 'Copied!' : 'Copy login details'}</button>
             {created.gym.ownerPhone && (
@@ -241,7 +242,7 @@ function AdminPortal() {
           </div>
           <BillingSection g={g} onChanged={load} onError={setError} />
           <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-            <button style={ghost} onClick={() => resetPin(g)}>Reset owner PIN</button>
+            <button style={ghost} onClick={() => resetPin(g)}>Reset owner password</button>
             {g.status === 'active'
               ? <button style={{ ...ghost, color: '#c00' }} onClick={() => setStatus(g, 'suspended')}>Suspend</button>
               : <button style={{ ...ghost, color: C.main }} onClick={() => setStatus(g, 'active')}>Activate</button>}
@@ -250,6 +251,7 @@ function AdminPortal() {
           </div>
         </div>
       ))}
+      <SecurityPanel />
     </Shell>
   );
 }

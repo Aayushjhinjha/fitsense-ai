@@ -27,6 +27,7 @@ function FaceEntry({ user }) {
   const [error, setError] = useState('');
   const [regMemberId, setRegMemberId] = useState('');
   const [regMsg, setRegMsg] = useState('');
+  const [consent, setConsent] = useState(false);
   const [regBusy, setRegBusy] = useState(false);
 
   const loadMembers = useCallback(async () => {
@@ -161,7 +162,8 @@ function FaceEntry({ user }) {
 
   // ---------- Register face ----------
   const registerFace = async () => {
-    if (!regMemberId) { setRegMsg('Pehle member chuno'); return; }
+    if (!regMemberId) { setRegMsg('Please choose a member first'); return; }
+    if (!consent) { setRegMsg('Please confirm the member has agreed to face registration.'); return; }
     setRegBusy(true);
     setRegMsg('');
     try {
@@ -172,7 +174,7 @@ function FaceEntry({ user }) {
         const res = await authFetch(`${API}/members/${regMemberId}/face`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ descriptor: Array.from(det.descriptor) }),
+          body: JSON.stringify({ descriptor: Array.from(det.descriptor), consent: true }),
         });
         const d = await res.json();
         if (!res.ok) {
@@ -328,11 +330,16 @@ function FaceEntry({ user }) {
             <div style={{ display: 'grid', gap: '10px' }}>
               <select value={regMemberId} onChange={e => { setRegMemberId(e.target.value); setRegMsg(''); }}
                 style={{ padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #ddd', fontSize: '13px' }}>
-                <option value="">Member chuno...</option>
+                <option value="">Choose a member...</option>
                 {members.map(m => (
                   <option key={m.id} value={m.id}>{m.name} ({m.code}) — {m.faceCount ? `${m.faceCount} photo registered` : 'no face registered'}</option>
                 ))}
               </select>
+
+              <label style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '12px', color: '#555', lineHeight: 1.4 }}>
+                <input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} style={{ marginTop: '2px' }} />
+                <span>The member has agreed to register their face for gym entry. Only a number code of the face is stored, never a photo, and they can ask to remove it at any time.</span>
+              </label>
 
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button onClick={registerFace} disabled={!cameraOn || !modelsLoaded || regBusy || !regMemberId}
@@ -341,7 +348,7 @@ function FaceEntry({ user }) {
                 </button>
                 {regMember && regMember.faceCount > 0 && (
                   <button onClick={clearFace} style={{ padding: '12px 16px', borderRadius: '8px', border: '1px solid #ddd', background: '#fff', color: '#c00', cursor: 'pointer', fontSize: '13px' }}>
-                    Hatao
+                    Remove
                   </button>
                 )}
               </div>

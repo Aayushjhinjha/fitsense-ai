@@ -6,13 +6,13 @@ h1{color:#2d6a4f}h2{margin-top:28px;color:#2d6a4f}a{color:#2d6a4f}.note{backgrou
 <h2>What we collect</h2><ul>
 <li><b>Gym owners:</b> gym name, owner name, phone number, PIN (stored only as a salted hash), settings.</li>
 <li><b>Members:</b> name, phone, plan, fee and payment records, attendance/entry records, and a PIN (salted hash).</li>
-<li><b>Face entry (optional):</b> only a 128-number face descriptor is stored. No photo is stored.</li>
+<li><b>Face entry (optional):</b> only a 128-number face descriptor is stored, and only after the member has agreed. No photo is stored. It can be removed at any time.</li>
 <li><b>Form checker / rep counter:</b> camera frames are processed in memory on the device/server to detect body pose and are not stored.</li>
 <li><b>AI chatbot and workout/diet planner:</b> your messages and the profile fields you enter (such as name, goal, level, weight) are sent to our AI provider (Groq) to generate replies. Your fitness profile is also kept on your own device (localStorage).</li></ul>
 <h2>Payments and messages</h2><p>Fee payments use the gym's own Razorpay account; reminders use the gym's own WhatsApp Business account. Card/UPI details are handled by Razorpay and never reach us. Gym subscription payments to FitSense use our Razorpay account.</p>
 <h2>How we use data</h2><p>To run the gym service: logins, memberships, fee tracking, reminders, attendance and AI features. We do not sell personal data or use it for advertising.</p>
 <h2>Sharing</h2><p>Only with service providers needed to run the app: hosting, Razorpay, WhatsApp (Meta) and Groq (AI). We may disclose data if required by law.</p>
 <h2>Retention and deletion</h2><p>Data is kept while the gym account is active. Members can delete their account inside the app (Account &rarr; Delete my account). Payment and attendance records may be kept without your name for the gym's accounting. See <a href="delete-account.html">Account deletion</a>.</p>
-<h2>Security</h2><p>PINs are hashed, sessions expire, login attempts are rate-limited and each gym's data is isolated. No system is perfectly secure.</p>
+<h2>Security</h2><p>Passwords and PINs are stored only as salted hashes. Saved payment and WhatsApp keys of gyms are encrypted. Sessions expire, repeated wrong logins are blocked, each gym's data is isolated, connections use HTTPS, the database is backed up daily, and logins and sensitive actions are recorded in a security log (time and IP address, kept for 180 days). No system is perfectly secure; if a data breach affects you we will inform the affected gyms without delay.</p>
 <h2>Children</h2><p>The app is meant for gym members; minors should use it with a parent's or guardian's consent.</p>
 <h2>Contact</h2><p>aayushpte@gmail.com</p></body></html>
